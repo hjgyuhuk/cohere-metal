@@ -34,7 +34,14 @@ jobs:
           STAGE="dist/cohere-metal-macos-arm64"
           mkdir -p "$STAGE"
           cp "$BIN_DIR/cohere-metal" "$STAGE/"
-          cp -R "$BIN_DIR/CohereMetal_CohereMetal.bundle" "$STAGE/"
+          shopt -s nullglob
+          bundles=("$BIN_DIR"/*.bundle)
+          if [ ${#bundles[@]} -eq 0 ]; then
+            echo "Error: no .bundle found in $BIN_DIR" >&2
+            ls -la "$BIN_DIR" >&2
+            exit 1
+          fi
+          cp -R "${bundles[@]}" "$STAGE/"
 
           tar -czf cohere-metal-macos-arm64.tar.gz -C dist cohere-metal-macos-arm64
           shasum -a 256 cohere-metal-macos-arm64.tar.gz > cohere-metal-macos-arm64.tar.gz.sha256
