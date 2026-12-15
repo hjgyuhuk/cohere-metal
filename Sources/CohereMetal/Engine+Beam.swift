@@ -17,7 +17,6 @@ extension Engine {
 
     final class BeamState {
         static let maxBeams = 4
-        static let numSlots = 8
         let headFloat: Mat
         let decNextMargin: MTLComputePipelineState
         let copyKVBeam: MTLComputePipelineState
@@ -29,6 +28,12 @@ extension Engine {
         let beamLogits: [MTLBuffer]
         let beamTokens: [MTLBuffer]
         let beamState: [MTLBuffer]
+
+        // Only surviving parents keep their slots. Each additional child needs one more, so
+        // maxBeams slots suffice. The greedy pass has finished before slot zero is reused.
+        static func cacheSlots(reusing greedy: MTLBuffer, bytes: Int) -> [MTLBuffer] {
+            [greedy] + (1..<maxBeams).map { _ in greedy.device.makeBuffer(length: bytes, options: .storageModePrivate)! }
+        }
 
         init(engine: Engine) throws {
             let gpu = engine.gpu
@@ -54,24 +59,14 @@ extension Engine {
             decNextMargin = try gpu.pipeline("dec_next_margin")
             copyKVBeam = try gpu.pipeline("copy_kv_beam")
 
-            // Build word-only token mask from vocab.json (ignore punctuation/whitespace-only tokens in margin gate)
-            var isWord = [UInt8](repeating: 1, count: dc.vocab)
-            let vocabURL = engine.model.folder.appendingPathComponent("vocab.json")
-            if let data = try? Data(contentsOf: vocabURL),
-               let pieces = try? JSONDecoder().decode([String].self, from: data) {
-                for (i, s) in pieces.enumerated() where i < dc.vocab {
-                    if i == engine.cfg.eos { isWord[i] = 1; continue }
-                    let hasAlnum = s.unicodeScalars.contains { CharacterSet.alphanumerics.contains($0) }
-                    isWord[i] = hasAlnum ? 1 : 0
-                }
-            }
+            let isWord = engine.detok.wordMask(vocab: dc.vocab, eos: engine.cfg.eos)
             let dev = gpu.device
             isWordBuf = dev.makeBuffer(bytes: isWord, length: dc.vocab, options: .storageModeShared)!
             logitsShared = dev.makeBuffer(length: dc.vocab * 4, options: .storageModeShared)!
             marginsBuf = dev.makeBuffer(length: engine.maxLen * 4, options: .storageModeShared)!
             let kvBytes = dc.layers * dc.kv_heads * engine.maxLen * dc.head_dim * 2
-            beamK = (0..<Self.numSlots).map { _ in dev.makeBuffer(length: kvBytes, options: .storageModePrivate)! }
-            beamV = (0..<Self.numSlots).map { _ in dev.makeBuffer(length: kvBytes, options: .storageModePrivate)! }
+            beamK = Self.cacheSlots(reusing: engine.cacheK, bytes: kvBytes)
+            beamV = Self.cacheSlots(reusing: engine.cacheV, bytes: kvBytes)
             beamLogits = (0..<Self.maxBeams).map { _ in dev.makeBuffer(length: dc.vocab * 4, options: .storageModeShared)! }
             beamTokens = (0..<Self.maxBeams).map { _ in dev.makeBuffer(length: engine.maxLen * 4, options: .storageModeShared)! }
             beamState = (0..<Self.maxBeams).map { _ in dev.makeBuffer(length: 32, options: .storageModeShared)! }
@@ -378,7 +373,7 @@ extension Engine {
                 let slot: Int
                 if idx == 0 { slot = 0 }
                 else {
-                    slot = (0..<BeamState.numSlots).first(where: { !usedSlots.contains($0) })!
+                    slot = (0..<BeamState.maxBeams).first(where: { !usedSlots.contains($0) })!
                     usedSlots.insert(slot)
                     pendingCopies.append((0, slot, prompt.count))
                 }
@@ -446,7 +441,7 @@ extension Engine {
                     assignedReuse.insert(prop.parentSlot)
                     nextActive.append(ActiveBeam(tokens: prop.tokens, logP: prop.logP, slot: prop.parentSlot))
                 } else {
-                    let freeSlot = (0..<BeamState.numSlots).first(where: { !busySlots.contains($0) })!
+                    let freeSlot = (0..<BeamState.maxBeams).first(where: { !busySlots.contains($0) })!
                     busySlots.insert(freeSlot)
                     pendingCopies.append((prop.parentSlot, freeSlot, pos + 1))
                     nextActive.append(ActiveBeam(tokens: prop.tokens, logP: prop.logP, slot: freeSlot))

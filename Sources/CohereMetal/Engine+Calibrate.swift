@@ -47,7 +47,7 @@ extension Engine {
                 let cbPre = gpu.queue.makeCommandBuffer()!
                 let passPre = Pass(cbPre, profiler: nil)
                 encodeMel(passPre, samples: chunk.count, T: T, audio: audioBuf, mel: melBuf, stats: melStats)
-                encodeSubsamplerOnly(passPre, T: T, T1: T1, T2: T2, T3: T3)
+                encodeSubsampler(passPre, T: T, T1: T1, T2: T2, T3: T3)
                 for i in 0..<gStart {
                     encodeSingleEncLayer(passPre, l: encRefs.layers[i], T3: T3, D: D, F: F)
                 }
@@ -228,36 +228,6 @@ extension Engine {
         }
         let meta: [String: Any] = ["clips": clips.count, "frames": totalFrames, "stitch_frames": stitchFrames, "dim": D, "ffn": F]
         try JSONSerialization.data(withJSONObject: meta, options: .prettyPrinted).write(to: outDir.appendingPathComponent("meta.json"))
-    }
-
-    private func encodeSubsamplerOnly(_ pass: Pass, T: Int, T1: Int, T2: Int, T3: Int) {
-        let D = cfg.encoder.dim
-        var e = pass.begin("sub_conv0")
-        e.setComputePipelineState(encRefs.subConv0)
-        e.setBuffer(melBuf, offset: 0, index: 0)
-        e.setBuffer(convW, offset: encRefs.subConv0W, index: 1)
-        e.setBuffer(model.buffer, offset: encRefs.subConv0B, index: 2)
-        e.setBuffer(sub0, offset: 0, index: 3)
-        var d2 = SIMD2<Int32>(Int32(T), Int32(T1))
-        e.setBytes(&d2, length: 8, index: 4)
-        e.setBuffer(melStats, offset: 0, index: 5)
-        e.dispatchThreadgroups(MTLSize(width: 1, height: 16, depth: T1), threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
-        func dw(_ input: MTLBuffer, _ output: MTLBuffer, Ti: Int, To: Int, Fi: Int, wOff: Int, bOff: Int) {
-            e = pass.begin("sub_dw")
-            e.setComputePipelineState(encRefs.subDw)
-            e.setBuffer(input, offset: 0, index: 0)
-            e.setBuffer(convW, offset: wOff, index: 1)
-            e.setBuffer(model.buffer, offset: bOff, index: 2)
-            e.setBuffer(output, offset: 0, index: 3)
-            var d3 = SIMD3<Int32>(Int32(Ti), Int32(To), Int32(Fi))
-            e.setBytes(&d3, length: 16, index: 4)
-            e.dispatchThreadgroups(MTLSize(width: 1, height: (Fi / 2) / 4, depth: To), threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
-        }
-        dw(sub0, sub1, Ti: T1, To: T2, Fi: 64, wOff: encRefs.subDw1W, bOff: encRefs.subDw1B)
-        gemm(pass, "sub pw1", x: (sub1, 0), mat: encRefs.subPw1, out: (sub1p, 0), M: T2 * 32, N: 256, K: 256)
-        dw(sub1p, sub2, Ti: T2, To: T3, Fi: 32, wOff: encRefs.subDw2W, bOff: encRefs.subDw2B)
-        gemm(pass, "sub pw2", x: (sub2, 0), mat: encRefs.subPw2, out: (sub2p, 0), M: T3 * 16, N: 256, K: 256)
-        gemm(pass, "sub out", x: (sub2p, 0), mat: encRefs.subOut, out: (x, 0), M: T3, N: D, K: 4096)
     }
 
     private func encodeSingleEncLayer(_ pass: Pass, l: EncoderRefs.Layer, T3: Int, D: Int, F: Int) {

@@ -30,6 +30,19 @@ final class Detokenizer {
         isByte = flags
     }
 
+    /// Beam search retries uncertain words and the end token. A single byte of a multibyte
+    /// character may belong to a word, even though it cannot be decoded on its own.
+    func wordMask(vocab: Int, eos: Int) -> [UInt8] {
+        var mask = [UInt8](repeating: 1, count: vocab)
+        for i in pieces.indices.prefix(vocab) where i != eos {
+            if special.contains(i) { mask[i] = 0; continue }
+            if isByte[i], pieces[i][0] >= 128 { continue }
+            let piece = String(decoding: pieces[i], as: UTF8.self)
+            mask[i] = piece.unicodeScalars.contains(where: CharacterSet.alphanumerics.contains) ? 1 : 0
+        }
+        return mask
+    }
+
     func decode(_ ids: [Int]) -> String {
         var out: [UInt8] = []
         for id in ids where id >= 0 && id < pieces.count && !special.contains(id) {

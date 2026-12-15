@@ -2,8 +2,7 @@ import Foundation
 import Metal
 
 final class CompactBeamState {
-    static let maxBeams = 4
-    static let numSlots = 8
+    static let maxBeams = Engine.BeamState.maxBeams
     let headFloat: CompactEngine.PackedDecMat
     let decNextMarginQ4: MTLComputePipelineState
     let copyKVBeam: MTLComputePipelineState
@@ -29,23 +28,14 @@ final class CompactBeamState {
         decNextMarginQ4 = try gpu.device.makeComputePipelineState(function: engine.compactLib.makeFunction(name: "dec_next_margin_q4")!)
         copyKVBeam = try gpu.pipeline("copy_kv_beam")
 
-        var isWord = [UInt8](repeating: 1, count: dc.vocab)
-        let vocabURL = engine.folder.appendingPathComponent("vocab.json")
-        if let data = try? Data(contentsOf: vocabURL),
-           let pieces = try? JSONDecoder().decode([String].self, from: data) {
-            for (i, s) in pieces.enumerated() where i < dc.vocab {
-                if i == engine.cfg.eos { isWord[i] = 1; continue }
-                let hasAlnum = s.unicodeScalars.contains { CharacterSet.alphanumerics.contains($0) }
-                isWord[i] = hasAlnum ? 1 : 0
-            }
-        }
+        let isWord = engine.detok.wordMask(vocab: dc.vocab, eos: engine.cfg.eos)
         let dev = gpu.device
         isWordBuf = dev.makeBuffer(bytes: isWord, length: dc.vocab, options: .storageModeShared)!
         logitsShared = dev.makeBuffer(length: dc.vocab * 4, options: .storageModeShared)!
         marginsBuf = dev.makeBuffer(length: engine.maxLen * 4, options: .storageModeShared)!
         let kvBytes = dc.layers * dc.kv_heads * engine.maxLen * dc.head_dim * 2
-        beamK = (0..<Self.numSlots).map { _ in dev.makeBuffer(length: kvBytes, options: .storageModePrivate)! }
-        beamV = (0..<Self.numSlots).map { _ in dev.makeBuffer(length: kvBytes, options: .storageModePrivate)! }
+        beamK = Engine.BeamState.cacheSlots(reusing: engine.cacheK, bytes: kvBytes)
+        beamV = Engine.BeamState.cacheSlots(reusing: engine.cacheV, bytes: kvBytes)
         beamLogits = (0..<Self.maxBeams).map { _ in dev.makeBuffer(length: dc.vocab * 4, options: .storageModeShared)! }
         beamTokens = (0..<Self.maxBeams).map { _ in dev.makeBuffer(length: engine.maxLen * 4, options: .storageModeShared)! }
         beamState = (0..<Self.maxBeams).map { _ in dev.makeBuffer(length: 32, options: .storageModeShared)! }
@@ -316,7 +306,7 @@ extension CompactEngine {
                 let slot: Int
                 if idx == 0 { slot = 0 }
                 else {
-                    slot = (0..<CompactBeamState.numSlots).first(where: { !usedSlots.contains($0) })!
+                    slot = (0..<CompactBeamState.maxBeams).first(where: { !usedSlots.contains($0) })!
                     usedSlots.insert(slot)
                     pendingCopies.append((0, slot, prompt.count))
                 }
@@ -385,7 +375,7 @@ extension CompactEngine {
                     assignedReuse.insert(c.parentSlot)
                     nextActive.append(ActiveBeam(tokens: c.tokens, logP: c.logP, slot: c.parentSlot))
                 } else {
-                    let freeSlot = (0..<CompactBeamState.numSlots).first(where: { !busySlots.contains($0) })!
+                    let freeSlot = (0..<CompactBeamState.maxBeams).first(where: { !busySlots.contains($0) })!
                     busySlots.insert(freeSlot)
                     pendingCopies.append((c.parentSlot, freeSlot, pos + 1))
                     nextActive.append(ActiveBeam(tokens: c.tokens, logP: c.logP, slot: freeSlot))

@@ -108,6 +108,14 @@ final class AlignmentHeads {
         }
     }
 
+    static func lastCapture(ctc: Int, boundary: Int, layers: Int) throws -> Int {
+        // capture() writes one of two distinct buffers at each requested layer.
+        guard (0..<layers).contains(ctc), (0..<layers).contains(boundary), ctc != boundary else {
+            throw EngineError.badModel("invalid encoder layers for word timestamp heads")
+        }
+        return max(ctc, boundary)
+    }
+
     /// Keeps the encoder's residual stream after block `layer` if a head reads it (call after every block).
     func capture(_ pass: Pass, layer: Int, x: MTLBuffer, rows: Int) {
         guard layer == config.ctc_layer || layer == config.boundary_layer else { return }

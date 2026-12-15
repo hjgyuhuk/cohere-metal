@@ -86,6 +86,14 @@ final class CohereMetalTests: XCTestCase {
         XCTAssertEqual(AudioLoader.fromPCM16(pcm), samples.map { Float($0) / 32768 })
     }
 
+    func testLastAlignmentCapture() throws {
+        XCTAssertEqual(try AlignmentHeads.lastCapture(ctc: 8, boundary: 18, layers: 24), 18)
+        XCTAssertEqual(try AlignmentHeads.lastCapture(ctc: 23, boundary: 0, layers: 24), 23)
+        XCTAssertThrowsError(try AlignmentHeads.lastCapture(ctc: -1, boundary: 8, layers: 24))
+        XCTAssertThrowsError(try AlignmentHeads.lastCapture(ctc: 8, boundary: 24, layers: 24))
+        XCTAssertThrowsError(try AlignmentHeads.lastCapture(ctc: 8, boundary: 8, layers: 24))
+    }
+
     func testWordTimesSplitAndForcedAlign() {
         XCTAssertEqual(WordTimes.splitWords("Hello,   world!\nTest"), ["Hello,", "world!", "Test"])
 

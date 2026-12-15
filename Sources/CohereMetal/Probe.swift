@@ -11,6 +11,8 @@ public enum GemmProbe {
                                (32, 32, 2), (64, 32, 2), (16, 32, 2), (32, 128, 4), (64, 128, 4), (128, 32, 4), (64, 64, 8),
                                (128, 64, 8), (128, 128, 8)]
 
+    public static let q8Tiles = tiles + [(16, 16, 1), (32, 16, 1)]
+
     public static let splitKTiles = [(8, 32, 2), (8, 64, 2), (16, 32, 1), (16, 32, 2), (16, 64, 2), (16, 64, 4), (32, 32, 2)]
 
     /// Whether a tile adds each output element exactly once under the residual epilogue (`out += y`), checked on this
@@ -119,7 +121,7 @@ public enum GemmProbe {
         var line = String(format: "%@M=%4d N=%4d K=%4d %@:", q8 ? "[Q8] " : "", M, N, K, paired ? "paired" : "")
         let prefix = q8 ? "gemm_q8" : "gemm"
         var results: [(String, Double)] = []
-        for (tm, tn, g) in tiles {
+        for (tm, tn, g) in (q8 ? q8Tiles : tiles) {
             let pipe = try gpu.pipeline("\(prefix)_\(tm)x\(tn)_\(g)", ints: [0: epi], bools: [1: false])
             func encode(_ enc: MTLComputeCommandEncoder, _ wb: MTLBuffer) {
                 enc.setComputePipelineState(pipe)

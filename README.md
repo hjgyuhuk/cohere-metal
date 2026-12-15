@@ -68,9 +68,9 @@ On the same M5 Pro, scored the same way and timed in one sitting, the 2.15B mode
 
 | | Model file | GPU memory | test-clean WER | test-other WER | test-clean speed | 87 s recording |
 |---|---|---|---|---|---|---|
-| Nano | 913 MB | 1,042 MB | 1.82% | 3.45% | 421x | 161 ms |
-| **2.15B, 8-bit** | **2.15 GB** | **2,182 MB** | **1.54%** | **2.73%** | **152x** | **478 ms** |
-| 2.15B, fp16 | 4.27 GB | 4,284 MB | 1.55% | 2.73% | 133x | 491 ms |
+| Nano | 913 MB | 965 MB | 1.82% | 3.45% | 421x | 161 ms |
+| **2.15B, 8-bit** | **2.15 GB** | **2,090 MB** | **1.54%** | **2.73%** | **152x** | **478 ms** |
+| 2.15B, fp16 | 4.27 GB | 4,192 MB | 1.55% | 2.73% | 133x | 491 ms |
 
 ## Smaller models
 
@@ -84,15 +84,15 @@ LibriSpeech, clean mode, scored the same way as the table above:
 | | Model file | GPU memory | test-clean WER | test-other WER |
 |---|---|---|---|---|
 | Cohere's PyTorch code (bf16) | 912 MB | | 1.83% | 3.46% |
-| cohere-metal, standard Nano | 913 MB | 1,042 MB | 1.82% | 3.45% |
-| **cohere-metal, 8-bit model** | **485 MB** | **589 MB** | **1.82%** | **3.47%** |
+| cohere-metal, standard Nano | 913 MB | 965 MB | 1.82% | 3.45% |
+| **cohere-metal, 8-bit model** | **485 MB** | **512 MB** | **1.82%** | **3.47%** |
 | **cohere-metal, 200 MB model** | **210 MB** | **254 MB** | **1.84%** | 3.56% |
-| **200 MB model with `--beam`** | **210 MB** | **286 MB** | **1.83%** | 3.52% |
+| **200 MB model with `--beam`** | **210 MB** | **266 MB** | **1.83%** | 3.52% |
 
 - test-other is LibriSpeech's harder set: 2,939 clips, 5.3 hours of noisier, less clear speech.
 - **Speed.** On test-clean the 8-bit model ran at 431x real time, standard Nano at 397x, the 200 MB model at 377x and Cohere's PyTorch code at 62x. On an 87-second recording the 8-bit model is about as fast as standard Nano, and the 200 MB model about 5% slower. These were measured with other apps running, so treat them as rough.
 - **Load time.** 0.07 s for the 8-bit model and 0.06 s for the 200 MB one.
-- `--beam` takes a second look at words the model is unsure of, on about a quarter of clips. It gains a little accuracy and halves the speed (206x on test-clean).
+- `--beam` takes a second look at words the model is unsure of, on about one clip in seven. It gains a little accuracy and costs about a quarter of the speed (about 280x on test-clean).
 - Word timestamps work with the 8-bit model, within 10 ms of standard Nano's on 2,197 of 2,199 words. The 200 MB model doesn't have them yet.
 - `--beam` works with standard Nano too: 1.79% on test-clean and 3.42% on test-other, a little better than Cohere's code.
 

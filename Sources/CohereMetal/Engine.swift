@@ -54,6 +54,9 @@ public final class Engine {
     static let maxClipSeconds = 35.0
     let maxFrames: Int, maxT1: Int, maxT2: Int, maxT3: Int, maxLen: Int
 
+    // Number of first depthwise output rows per dispatch. Its input tile fits in sub1p's storage.
+    static let subTileRows = 192
+
     // encoder buffers
     let audioBuf, melBuf, melStats, melTw, melBinRange, convW, sub0, sub1, sub1p, sub2, sub2p: MTLBuffer
     let x, xn, h, qkv, ah, g, g2, enc: MTLBuffer
@@ -150,20 +153,32 @@ public final class Engine {
         let subDw2WOff = appendTransposed("sub.dw2.w", channels: 256)
         let encDwWOffs = (0..<cfg.encoder.layers).map { appendTransposed("enc.\($0).conv.dw.w", channels: D) }
         convW = device.makeBuffer(bytes: convWeights, length: convWeights.count * 4)!
-        sub0 = bp(max(maxT1 * 64 * 256 * 2, L * maxT3 * 2 * DD * 2))
-        sub1 = bp(maxT2 * 32 * 256 * 2)
-        sub1p = bp(maxT2 * 32 * 256 * 2)
-        sub2 = bp(maxT3 * 16 * 256 * 2)
-        sub2p = bp(maxT3 * 16 * 256 * 2)
-        x = bp(maxT3 * D * 4)
+        // Serial dispatches let each stage reuse the previous stage's scratch. Keep sub0 free
+        // for split-K from the sub2p -> x projection onward, then for the cross-KV transpose.
+        let sub1Bytes = maxT2 * 32 * 256 * 2, sub2Bytes = maxT3 * 16 * 256 * 2
+        let crossBytes = L * maxT3 * 2 * DD * 2
+        let cacheBytes = L * cfg.decoder.kv_heads * maxLen * cfg.decoder.head_dim * 2
+        let tileBytes = (Self.subTileRows * 2 + 1) * 64 * 256 * 2
+        sub0 = bp(max(tileBytes, sub1Bytes, crossBytes, cacheBytes))
+        sub1 = bp(max(sub1Bytes, sub2Bytes, maxT3 * D * 4, crossBytes))
+        sub1p = sub0
+        sub2 = sub1
+        sub2p = bp(max(sub2Bytes, maxT3 * max(F, 3 * D) * 2, cacheBytes))
+
+        // Each block keeps the residual in x and alternates its intermediates between xn and h.
+        x = sub1
         xn = bp(maxT3 * D * 2)
-        h = bp(maxT3 * F * 2)
-        qkv = bp(maxT3 * 3 * D * 2)
-        ah = bp(maxT3 * D * 2)
-        g = bp(maxT3 * D * 2)
-        g2 = bp(maxT3 * D * 2)
-        enc = bp(maxT3 * D * 2)
-        crossKV = bp(L * maxT3 * 2 * DD * 2)
+        h = sub2p
+        qkv = h
+        ah = xn
+        g = h
+        g2 = xn
+        enc = xn
+
+        // The transpose reads sub0 and writes crossKV. Self-attention fills its caches afterwards.
+        crossKV = sub1
+        cacheK = sub0
+        cacheV = sub2p
         let cknW = b(L * cfg.decoder.head_dim * 4)
         for i in 0..<L {
             memcpy(cknW.contents().advanced(by: i * cfg.decoder.head_dim * 4),
@@ -177,8 +192,6 @@ public final class Engine {
         dq = bp(R * DD * 2)
         dh = bp(R * cfg.decoder.ffn * 2)
         logits = bp(cfg.decoder.vocab * 4)
-        cacheK = bp(L * cfg.decoder.kv_heads * maxLen * cfg.decoder.head_dim * 2)
-        cacheV = bp(L * cfg.decoder.kv_heads * maxLen * cfg.decoder.head_dim * 2)
         tokens = b(maxLen * 4)
         state = b(32)
         indirectArgs = b(16 * 12)
@@ -372,9 +385,19 @@ public final class Engine {
 
     struct GemmMat {
         let wBuf: MTLBuffer, w: Int, b: Int, s: Int  // s >= 0 when weights are int8 (per-row fp32 scales at offset s)
+        let fullM5: Bool
         let opXS, opS, opM, opML, opL, opXL: GemmOp
 
         func pick(_ M: Int) -> GemmOp {
+            // The 2.15B projections on M5 Pro change winners at multiples of 16.
+            if fullM5 {
+                if M <= 48 { return opXS }
+                if M <= 64 { return opS }
+                if M <= 80 { return opM }
+                if M <= 96 { return opML }
+                if M <= 128 { return opL }
+                return opXL
+            }
             if M <= 50 { return opXS }
             if M <= 110 { return opS }
             if M <= 190 { return opM }
@@ -411,8 +434,13 @@ public final class Engine {
         return copy
     }
 
+    // Representative frame counts in GemmMat.pick order. Use the same samples for warmup and dispatch.
+    private var fullM5: Bool { cfg.encoder.dim == 1280 && gpu.profile == .apple10Compact }
+    private var gemmSamples: [Int] { fullM5 ? [38, 61, 75, 93, 120, 400] : [38, 75, 138, 213, 400, 4600] }
+
     private func resolveEncoder(subConv0W: Int, subDw1W: Int, subDw2W: Int, encDwW: [Int]) throws -> EncoderRefs {
         let c = cfg.encoder, D = c.dim, F = c.ffn, dc = cfg.decoder, DD = dc.dim
+        let samples = gemmSamples
         func gmat(_ wt: String, copy: MTLBuffer? = nil, _ bias: String?, N: Int, K: Int, epi: Epi) throws -> GemmMat {
             let paired = epi == .swiglu || epi == .glu
             let hasBias = bias != nil
@@ -431,7 +459,9 @@ public final class Engine {
             }
             return GemmMat(wBuf: copy ?? model.buffer, w: copy == nil ? model.offset(wt) : 0,
                            b: bias.map { model.offset($0) } ?? 0, s: scaleOff,
-                           opXS: try makeOp(38), opS: try makeOp(75), opM: try makeOp(138), opML: try makeOp(213), opL: try makeOp(400), opXL: try makeOp(4600))
+                           fullM5: fullM5,
+                           opXS: try makeOp(samples[0]), opS: try makeOp(samples[1]), opM: try makeOp(samples[2]),
+                           opML: try makeOp(samples[3]), opL: try makeOp(samples[4]), opXL: try makeOp(samples[5]))
         }
         let layers = try (0..<c.layers).map { i in
             let o = "enc.\(i)."
@@ -460,7 +490,7 @@ public final class Engine {
             melStats: try gpu.pipeline("mel_stats"),
             subConv0: try gpu.pipeline("sub_conv0"),
             subDw: try gpu.pipeline("sub_dw"),
-            rmsnorm: try gpu.pipeline("rmsnorm_rows"),
+            rmsnorm: try gpu.pipeline(encoderKernels.rmsnorm),
             qkNormRope: try gpu.pipeline(encoderKernels.rope),
             attnEnc: try gpu.pipeline(encoderKernels.attention),
             dwconvSilu: try gpu.pipeline(encoderKernels.convolution),
@@ -706,6 +736,8 @@ public final class Engine {
         var timing = Timing()
         let (T, T1, T2, T3) = frames(audio.count)
         guard T >= 2 else { return (T, T3, timing) }
+        let last = try AlignmentHeads.lastCapture(ctc: heads.config.ctc_layer, boundary: heads.config.boundary_layer,
+                                                  layers: encRefs.layers.count)
         let t0 = Date()
         audio.withUnsafeBytes { _ = memcpy(audioBuf.contents(), $0.baseAddress!, $0.count) }
         timing.mel = Date().timeIntervalSince(t0)
@@ -713,7 +745,7 @@ public final class Engine {
         let cb = gpu.queue.makeCommandBuffer()!
         let pass = Pass(cb, profiler: profiler)
         encodeMel(pass, samples: audio.count, T: T, audio: audioBuf, mel: melBuf, stats: melStats)
-        encodeEncoder(pass, T: T, T1: T1, T2: T2, T3: T3, heads: heads)
+        encodeEncoder(pass, T: T, T1: T1, T2: T2, T3: T3, heads: heads, through: last)
         heads.encode(pass, T: T, T3: T3, mel: melBuf, melStats: melStats)
         pass.end()
         cb.commit()
@@ -885,8 +917,6 @@ public final class Engine {
 
     enum Epi: Int32 { case store = 0, swiglu = 1, glu = 2, silu = 3, residual = 4, float = 5, argmax = 6 }
 
-    private func w(_ name: String) -> (MTLBuffer, Int) { (model.buffer, model.offset(name)) }
-
     /// Tile for the sequence matrix multiply (rows, columns, simdgroups), tuned across M3 Ultra, M4 Pro, M5 Pro,
     /// M5 Max, and M5 Ultra via `gemmbench` (fp16 and native Metal 4 int8).
     /// (768, 2304) and (768, 768) unpaired are the residual multiplies. They must never get 16x32/4 or 32x16/4: on
@@ -920,6 +950,23 @@ public final class Engine {
             }
 
         case .apple10Compact:
+            // 2.15B on M5 Pro. Use direct GEMMs here. Splitting K changed
+            // decoded tokens on dev-other in both short buckets.
+            if M <= 128 {
+                switch (N, K, paired, isQ8) {
+                case (3840, 1280, _, true) where M <= 96:
+                    return M <= 64 ? (64, 64, 8) : (16, 32, 1)
+                case (1280, 3840, false, true):
+                    return M <= 48 ? (16, 64, 4) : M <= 80 ? (16, 16, 1) : (32, 16, 1)
+                case (1280, 1280, _, true):
+                    return M <= 80 ? (16, 32, 2) : (32, 16, 1)
+                case (1280, 4096, false, false):
+                    return M <= 48 ? (16, 64, 4) : (32, 32, 4)
+                case (16384, 1280, false, false) where M <= 64:
+                    return (64, 64, 8)
+                default: break
+                }
+            }
             if isQ8 {
                 switch (N, K, paired) {
                 case (2304, 768, true):  return M <= 50 ? (16, 32, 2) : M <= 110 ? (32, 32, 2) : (16, 128, 4)
@@ -1260,40 +1307,58 @@ public final class Engine {
         e.dispatchThreadgroups(MTLSize(width: 4, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
     }
 
-    /// The encoder on the GPU: melBuf and melStats in, `enc` out.
-    func encodeEncoder(_ pass: Pass, T: Int, T1: Int, T2: Int, T3: Int, heads: AlignmentHeads? = nil) {
-        let c = cfg.encoder, D = c.dim, F = c.ffn
-        // subsampler
-        var e = pass.begin("sub_conv0")
-        e.setComputePipelineState(encRefs.subConv0)
-        e.setBuffer(melBuf, offset: 0, index: 0)
-        e.setBuffer(convW, offset: encRefs.subConv0W, index: 1)
-        e.setBuffer(model.buffer, offset: encRefs.subConv0B, index: 2)
-        e.setBuffer(sub0, offset: 0, index: 3)
-        var d2 = SIMD2<Int32>(Int32(T), Int32(T1))
-        e.setBytes(&d2, length: 8, index: 4)
-        e.setBuffer(melStats, offset: 0, index: 5)
-        e.dispatchThreadgroups(MTLSize(width: 1, height: 16, depth: T1), threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
-
-        func dw(_ input: MTLBuffer, _ output: MTLBuffer, Ti: Int, To: Int, Fi: Int, wOff: Int, bOff: Int) {
-            e = pass.begin("sub_dw")
+    /// The first two convolutions need only a tile of the large 256-channel intermediate.
+    /// Each output at t reads rows 2t-1...2t+1. Recompute the shared row at each seam so that
+    /// only the real beginning and end of the clip are padded with zeros.
+    func encodeSubsampler(_ pass: Pass, T: Int, T1: Int, T2: Int, T3: Int) {
+        let D = cfg.encoder.dim
+        func dw(_ input: MTLBuffer, _ output: MTLBuffer, Ti: Int, To: Int, Fi: Int, wOff: Int, bOff: Int,
+                firstRow: Int = 0, pad: Int = 1) {
+            let e = pass.begin("sub_dw")
             e.setComputePipelineState(encRefs.subDw)
             e.setBuffer(input, offset: 0, index: 0)
             e.setBuffer(convW, offset: wOff, index: 1)
             e.setBuffer(model.buffer, offset: bOff, index: 2)
-            e.setBuffer(output, offset: 0, index: 3)
-            var d3 = SIMD3<Int32>(Int32(Ti), Int32(To), Int32(Fi))
-            e.setBytes(&d3, length: 16, index: 4)
+            e.setBuffer(output, offset: firstRow * (Fi / 2) * 256 * 2, index: 3)
+            var dims = SIMD4<Int32>(Int32(Ti), Int32(To), Int32(Fi), Int32(pad))
+            e.setBytes(&dims, length: 16, index: 4)
             e.dispatchThreadgroups(MTLSize(width: 1, height: (Fi / 2) / 4, depth: To), threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
         }
-        dw(sub0, sub1, Ti: T1, To: T2, Fi: 64, wOff: encRefs.subDw1W, bOff: encRefs.subDw1B)
+
+        for start in stride(from: 0, to: T2, by: Self.subTileRows) {
+            let end = min(start + Self.subTileRows, T2)
+            let first = max(0, 2 * start - 1)
+            let count = min(T1, 2 * end) - first
+            let e = pass.begin("sub_conv0")
+            e.setComputePipelineState(encRefs.subConv0)
+            e.setBuffer(melBuf, offset: 0, index: 0)
+            e.setBuffer(convW, offset: encRefs.subConv0W, index: 1)
+            e.setBuffer(model.buffer, offset: encRefs.subConv0B, index: 2)
+            e.setBuffer(sub0, offset: 0, index: 3)
+            var dims = SIMD2<Int32>(Int32(T), Int32(first))
+            e.setBytes(&dims, length: 8, index: 4)
+            e.setBuffer(melStats, offset: 0, index: 5)
+            e.dispatchThreadgroups(MTLSize(width: 1, height: 16, depth: count),
+                                   threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+            dw(sub0, sub1, Ti: count, To: end - start, Fi: 64, wOff: encRefs.subDw1W, bOff: encRefs.subDw1B,
+               firstRow: start, pad: start == 0 ? 1 : 0)
+        }
         gemm(pass, "gemm silu 256x256", x: (sub1, 0), mat: encRefs.subPw1, out: (sub1p, 0), M: T2 * 32, N: 256, K: 256)
         dw(sub1p, sub2, Ti: T2, To: T3, Fi: 32, wOff: encRefs.subDw2W, bOff: encRefs.subDw2B)
         gemm(pass, "gemm silu 256x256", x: (sub2, 0), mat: encRefs.subPw2, out: (sub2p, 0), M: T3 * 16, N: 256, K: 256)
         gemm(pass, "gemm float \(D)x4096", x: (sub2p, 0), mat: encRefs.subOut, out: (x, 0), M: T3, N: D, K: 4096)
+    }
 
+    /// The encoder on the GPU: melBuf and melStats in, `enc` out.
+    /// Forced alignment only needs the captured layers. Transcription still needs the normalized final output.
+    func encodeEncoder(_ pass: Pass, T: Int, T1: Int, T2: Int, T3: Int, heads: AlignmentHeads? = nil,
+                       through lastCapture: Int? = nil) {
+        let c = cfg.encoder, D = c.dim, F = c.ffn
+        encodeSubsampler(pass, T: T, T1: T1, T2: T2, T3: T3)
         var tBytes = Int32(T3)
-        for (i, l) in encRefs.layers.enumerated() {
+        let count = lastCapture.map { $0 + 1 } ?? encRefs.layers.count
+        for i in 0..<count {
+            let l = encRefs.layers[i]
             if skipEncLayers.contains(i) {
                 heads?.capture(pass, layer: i, x: x, rows: T3)
                 continue
@@ -1307,7 +1372,7 @@ public final class Engine {
             gemm(pass, "gemm store \(3 * D)x\(D)", x: (xn, 0), mat: l.attnQkv, out: (qkv, 0), M: T3, N: 3 * D, K: D)
             normRope(pass, buf: (qkv, 0), rows: T3, rowStride: 3 * D, qHeads: c.heads, kHeads: c.heads, qOff: 0, kOff: D,
                        qwOff: l.attnQn, kwOff: l.attnKn, rope: true, eps: c.eps)
-            e = pass.begin("attn_enc")
+            var e = pass.begin("attn_enc")
             e.setComputePipelineState(encRefs.attnEnc)
             e.setBuffer(qkv, offset: 0, index: 0)
             e.setBuffer(ah, offset: 0, index: 1)
@@ -1332,6 +1397,7 @@ public final class Engine {
             gemm(pass, "gemm residual \(D)x\(F)", x: (h, 0), mat: l.ff2Down, out: (x, 0), M: T3, N: D, K: F, scale: 0.5)
             heads?.capture(pass, layer: i, x: x, rows: T3)
         }
+        if lastCapture != nil { return }
         rmsnorm(pass, x: x, wOff: encRefs.encOutNorm, y: enc, rows: T3, D: D, eps: c.eps)
     }
 
@@ -1510,10 +1576,10 @@ public final class Engine {
     }
 
     // Model.check accepts only these two encoder layouts.
-    private var encoderKernels: (rope: String, attention: String, convolution: String) {
+    private var encoderKernels: (rmsnorm: String, rope: String, attention: String, convolution: String) {
         cfg.encoder.dim == 768
-            ? ("qk_norm_rope96", "attn_enc", "dwconv_silu")
-            : ("qk_norm_rope160", "attn_enc160", "dwconv_silu1280")
+            ? ("rmsnorm_rows", "qk_norm_rope96", "attn_enc", "dwconv_silu")
+            : ("rmsnorm_rows1280", "qk_norm_rope160", "attn_enc160", "dwconv_silu1280")
     }
 
     /// Compiles every pipeline up front so the first transcription doesn't pay for it.
@@ -1528,7 +1594,7 @@ public final class Engine {
         ]
         for shape in shapes {
             let prefix = shape.q8 ? "gemm_q8" : "gemm"
-            for M in [38, 75, 138, 213, 400, 4600] {
+            for M in gemmSamples {
                 if let sk = Engine.gemmSplitK(profile: gpu.profile, isQ8: shape.q8, M: M, N: shape.N, K: shape.K, epi: shape.epi) {
                     _ = try gpu.pipeline("\(prefix)_splitk\(sk.sk)_\(sk.tm)x\(sk.tn)_\(sk.sgs)", ints: [0: shape.epi.rawValue], bools: [1: shape.bias])
                     _ = try gpu.pipeline("gemm_splitk\(sk.sk)_reduce", ints: [0: shape.epi.rawValue], bools: [1: shape.bias, 8: shape.q8])
@@ -1538,7 +1604,7 @@ public final class Engine {
                 }
             }
         }
-        for name in ["rmsnorm_rows", encoderKernels.rope, encoderKernels.attention, encoderKernels.convolution, "sub_conv0", "sub_dw",
+        for name in [encoderKernels.rmsnorm, encoderKernels.rope, encoderKernels.attention, encoderKernels.convolution, "sub_conv0", "sub_dw",
                      "mel_frames", "mel_stats", "cross_kv_norm_transpose", "quantize_rows", "quantize_rows_q4",
                      "dec_prep", "dec_self_attn", "dec_self_attn_one",
                      "dec_cross_attn", "dec_next", "dec_embed"] {

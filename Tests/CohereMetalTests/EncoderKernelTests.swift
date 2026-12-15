@@ -38,6 +38,36 @@ final class EncoderKernelTests: XCTestCase {
         for i in expected.count..<(expected.count + 128) { XCTAssertEqual(got[i], Float16(19), "\(label): output guard") }
     }
 
+    func testEncoderRMSNormAgainstCPU() throws {
+        guard MTLCreateSystemDefaultDevice() != nil else { throw XCTSkip("Metal device required") }
+        let gpu = try GPU()
+        for d in [768, 1280] {
+            let pipe = try gpu.pipeline(d == 768 ? "rmsnorm_rows" : "rmsnorm_rows1280")
+            let rows = 5, eps: Float = 1e-5
+            let x = values(rows * d, salt: 29), w = values(d, salt: 83)
+            let input = buffer(gpu, x), weights = buffer(gpu, w)
+            let output = buffer(gpu, [Float16](repeating: 19, count: rows * d + 128))
+            var params = (Int32(d), eps)
+            try submit(gpu) { e in
+                e.setComputePipelineState(pipe)
+                e.setBuffer(input, offset: 0, index: 0)
+                e.setBuffer(weights, offset: 0, index: 1)
+                e.setBuffer(output, offset: 0, index: 2)
+                e.setBytes(&params, length: 8, index: 3)
+                e.dispatchThreadgroups(MTLSize(width: rows, height: 1, depth: 1),
+                                       threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1))
+            }
+            var expected = x
+            for row in 0..<rows {
+                let range = (row * d)..<((row + 1) * d)
+                let ss = x[range].reduce(Float(0)) { $0 + $1 * $1 }
+                let rms = sqrt(ss / Float(d) + eps)
+                for i in range { expected[i] = x[i] * w[i % d] / rms }
+            }
+            check(output, expected, tolerance: 0.001, label: "RMSNorm D=\(d)")
+        }
+    }
+
     func testEncoderAttentionAgainstCPU() throws {
         guard MTLCreateSystemDefaultDevice() != nil else { throw XCTSkip("Metal device required") }
         let gpu = try GPU()

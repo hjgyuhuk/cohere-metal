@@ -460,7 +460,8 @@ do {
             // gemmbench residual: the tiles that add an output element twice under the residual epilogue on this GPU.
             // None of them may serve a residual multiply (GemmProbe.residualAddsOnce, Engine.gemmTile).
             for q8 in [false, true] {
-                let bad = try GemmProbe.tiles.filter { try !GemmProbe.residualAddsOnce(gpu: gpu, tile: $0, q8: q8) }
+                let tiles = q8 ? GemmProbe.q8Tiles : GemmProbe.tiles
+                let bad = try tiles.filter { try !GemmProbe.residualAddsOnce(gpu: gpu, tile: $0, q8: q8) }
                 print("\(gpu.device.name), \(q8 ? "int8" : "fp16") weights: "
                       + (bad.isEmpty ? "every tile adds once" : "add twice: " + bad.map { "\($0.0)x\($0.1)/\($0.2)" }.joined(separator: " ")))
             }
