@@ -25,6 +25,8 @@ cohere-metal: Cohere Transcribe 2.0 and Nano on the Mac's GPU.
   cohere-metal tsbench --manifest m.jsonl   time with and without --timestamps, clip by clip, alternating
   cohere-metal calibrate --manifest m.jsonl --out <dir> [--limit 160]
       Records how the encoder's inputs look on real speech, for tools/export_compact.py. Used by tools/build_compact.sh.
+  cohere-metal worker [--model-dir <dir>] [--compact <dir>] [--language <code>|auto] [--verbatim]
+      Persistent NDJSON stdin/stdout worker for desktop apps (accepts pcmBase64 / path, keepWarm, unload, shutdown).
 
 Developer probes: gemmbench, gemvbench, stepbench [cfg...], idlebench <audio> [gap s] [n] (see main.swift).
 The model is read from ~/.cache/cohere-metal/nano, or $COHERE_METAL_DIR (make it with tools/export.py).
@@ -603,6 +605,15 @@ do {
         let gpuMB = Double(engine.device.currentAllocatedSize) / 1048576.0
         print(String(format: "membench: load=%.2fs | pre: phys=%.1f MB rss=%.1f MB | post-load: phys=%.1f MB rss=%.1f MB | post-long: phys=%.1f MB rss=%.1f MB | Metal GPU=%.1f MB | wall=%.1f ms",
                      loadS, m0.physMB, m0.rssMB, m1.physMB, m1.rssMB, m2.physMB, m2.rssMB, gpuMB, t.total * 1000))
+
+    case "worker":
+        runWorker(
+            args: Array(args.dropFirst()),
+            defaultMode: mode,
+            defaultLanguage: language,
+            int4: int4,
+            encoderBackend: encoderBackend
+        )
 
     default:
         print(usage)
